@@ -6,6 +6,7 @@ import json
 import math
 import re
 import subprocess
+import platform
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -46,8 +47,10 @@ def harness_commit_sha(path: Path = HARNESS_DIR) -> dict:
 def compute_budget_cap(full_run_cost_usd: float, sprint_plan: dict) -> float:
     """Hard budget cap for N21-N23 = full_run_cost x (sum of sprint full_runs + regression_runs) x (1 + safety_margin),
     rounded UP to the next cent (beware float noise: round to 6 decimals before the ceiling)."""
-    # TODO(Block 3.13 – budget cap N21-N23): round up to the cent without float noise
-    raise NotImplementedError("TODO(Block 3.13 – budget cap N21-N23)")
+    from decimal import Decimal, ROUND_CEILING
+    runs=sum(int(v.get("full_runs",0)) for v in sprint_plan.get("sprints",{}).values())+int(sprint_plan.get("regression_runs",0))
+    value=Decimal(str(round(float(full_run_cost_usd),6)))*runs*(Decimal("1")+Decimal(str(sprint_plan.get("safety_margin",0))))
+    return float(value.quantize(Decimal("0.01"),rounding=ROUND_CEILING))
 
 
 def build_manifest(team_name: str, baseline: dict, exclusions: list[dict], k: int, n_trials: int,
@@ -72,8 +75,42 @@ def build_manifest(team_name: str, baseline: dict, exclusions: list[dict], k: in
     pin = json.loads((BENCH_DIR / "PIN.json").read_text())
     rel = baseline["reliability"]
     econ = baseline["economics"]
-    # TODO(Block 3.14 – build manifest): fill every field; refuse an unpinned benchmark or a wrong lockfile
-    raise NotImplementedError("TODO(Block 3.14 – build manifest)")
+    if not __import__("lab20.preflight",fromlist=["verify_pin"]).verify_pin(BENCH_DIR)["ok"]:
+        raise ValueError("benchmark does not match its pinned tree")
+    sums=__import__("lab20.preflight",fromlist=["verify_checksums"]).verify_checksums(SLICES/"SHA256SUMS")
+    task_file=SLICES/"retail_dev_task_ids.json"
+    if not sums.get("retail_dev_task_ids.json",False): raise ValueError("original task slice checksum mismatch")
+    lock=check_lockfile(ROOT/"requirements.lock")
+    if not lock["ok"]: raise ValueError("requirements.lock does not match installed packages: "+"; ".join(lock["mismatches"]))
+    hc=harness_commit_sha()
+    harness_cfg=registry["harnesses"][harness]
+    prompt=ROOT/harness_cfg["system_prompt"]
+    release=verify_harness_pin(HARNESS_DIR)
+    models=registry
+    frozen_at=frozen_at or datetime.now(ICT).isoformat(timespec="seconds")
+    total=json.loads(task_file.read_text(encoding="utf-8"))
+    ids=total["task_ids"] if isinstance(total,dict) else total
+    snap=lambda section,key: registry[section][key]["snapshot"]
+    plan=load_yaml(CONFIG/"sprint_plan.yaml")
+    cap=compute_budget_cap(econ["full_run_cost_usd"],plan)
+    m={"team_name":team_name,"frozen_at":frozen_at,
+       "benchmark":{"name":"tau2-bench-retail","repo_commit_sha":pin["commit_sha"],
+                    "task_ids_sha256":sha256_file(task_file),"total_tasks":len(ids),
+                    "evaluated_tasks":len(ids)-len({e["id"] for e in exclusions}),"audit_exclusions":exclusions},
+       "harness":{"git_commit_sha":hc["sha"],"sha_source":hc["source"],"dirty":hc["dirty"],
+                 "release_sha":json.loads((HARNESS_DIR/"PIN.json").read_text())["release_sha"],
+                 "release_tree_match":release["ok"],"system_prompt_sha256":sha256_file(prompt)},
+       "models":{"target_model":snap("targets",model),"user_simulator":snap("simulators",simulator),
+                 "target_params":models["targets"][model]["params"],"simulator_params":models["simulators"][simulator]["params"]},
+       "protocol":{"k":k,"n_trials":n_trials,"hard_budget_cap_usd_n21_n23":cap},
+       "baseline_metrics":{"pass_1":round(rel["pass_1"],4),"pass_k":round(rel["pass_k"],4),
+          "ci_95_pass_k":[round(x,4) for x in rel["pass_k_bootstrap_ci"]],
+          "cost_per_solved_task_usd":round(econ["cost_per_solved_task_usd"],4),
+          "latency_per_solved_task_sec":round(econ["latency_per_solved_task_sec"],2),
+          "p95_latency_sec":round(econ["p95_latency_sec"],2),"eval_overhead_usd":round(econ["eval_overhead_usd"],4)},
+       "environment":{"python":platform.python_version(),"requirements_lock_sha256":sha256_file(ROOT/"requirements.lock"),
+                      "installed_versions":lock["packages"]}}
+    return m
 
 
 def validate_manifest(m: dict) -> list[str]:
@@ -89,8 +126,40 @@ def validate_manifest(m: dict) -> list[str]:
       * every audit_exclusions entry has id and reason in {Ambiguous-Instruction, Checker-Bug}.
       * harness.dirty is not True: a manifest frozen from uncommitted harness changes is not reproducible.
     """
-    # TODO(Block 3.15 – validate manifest): Gate 4 checks listed in the docstring
-    raise NotImplementedError("TODO(Block 3.15 – validate manifest)")
+    p=[]
+    def get(path):
+        x=m
+        try:
+            for key in path:x=x[key]
+            return x
+        except (KeyError,TypeError): return None
+    name=get(("team_name",))
+    if not isinstance(name,str) or not name.strip() or any(x in name for x in "<>"):p.append("invalid team_name")
+    try:
+        dt=datetime.fromisoformat(get(("frozen_at",)))
+        if dt.tzinfo is None:p.append("frozen_at requires timezone")
+    except (ValueError,TypeError):p.append("invalid frozen_at")
+    for path,regex in [(("benchmark","repo_commit_sha"),SHA1_RE),(("harness","git_commit_sha"),SHA1_RE),
+                       (("benchmark","task_ids_sha256"),SHA256_RE),(("harness","system_prompt_sha256"),SHA256_RE)]:
+        if not isinstance(get(path),str) or not regex.fullmatch(get(path)):p.append(f"invalid {'.'.join(path)}")
+    for key in ("target_model","user_simulator"):
+        val=get(("models",key))
+        if not isinstance(val,str) or not val or any(x in val.lower() for x in ("latest","preview")):p.append(f"invalid models.{key}")
+    k,n=get(("protocol","k")),get(("protocol","n_trials")); cap=get(("protocol","hard_budget_cap_usd_n21_n23"))
+    if not isinstance(k,int) or isinstance(k,bool) or not isinstance(n,int) or isinstance(n,bool) or not 1<=k<=n:p.append("invalid protocol k/n_trials")
+    if not isinstance(cap,(int,float)) or isinstance(cap,bool) or cap<=0:p.append("invalid hard budget cap")
+    for key in ("pass_1","pass_k"):
+        v=get(("baseline_metrics",key))
+        if not isinstance(v,(int,float)) or isinstance(v,bool) or not 0<=v<=1:p.append(f"invalid baseline_metrics.{key}")
+    ci=get(("baseline_metrics","ci_95_pass_k")); pk=get(("baseline_metrics","pass_k"))
+    if not isinstance(ci,list) or len(ci)!=2 or not all(isinstance(v,(int,float)) for v in ci) or ci[0]>pk or pk>ci[1]:p.append("invalid ci_95_pass_k")
+    for key in ("cost_per_solved_task_usd","latency_per_solved_task_sec","p95_latency_sec","eval_overhead_usd"):
+        v=get(("baseline_metrics",key))
+        if not isinstance(v,(int,float)) or isinstance(v,bool) or v<0:p.append(f"invalid baseline_metrics.{key}")
+    exclusions=get(("benchmark","audit_exclusions"))
+    if not isinstance(exclusions,list) or any(not isinstance(e,dict) or not e.get("id") or e.get("reason") not in {"Ambiguous-Instruction","Checker-Bug"} for e in exclusions):p.append("invalid audit_exclusions")
+    if get(("harness","dirty")) is True:p.append("harness is dirty")
+    return p
 
 
 def write_manifest(m: dict, path: Path) -> None:

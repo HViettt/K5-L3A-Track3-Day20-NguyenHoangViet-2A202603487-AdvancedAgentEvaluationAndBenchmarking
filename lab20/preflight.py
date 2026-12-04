@@ -34,6 +34,12 @@ def sha256_file(path: str | Path) -> str:
     return h.hexdigest()
 
 
+def _checkout_sha256(path: str | Path) -> str:
+    """Hash text content consistently across Git's Windows CRLF checkout conversion."""
+    data = Path(path).read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
 def tree_sha256(root: str | Path) -> str:
     """Content hash of a directory tree (used to pin vendored repos without .git).
 
@@ -55,7 +61,7 @@ def tree_sha256(root: str | Path) -> str:
         files.append((p.relative_to(root).as_posix(), p))
     h = hashlib.sha256()
     for rel, p in sorted(files):
-        h.update(f"{rel}\0{sha256_file(p)}\n".encode())
+        h.update(f"{rel}\0{_checkout_sha256(p)}\n".encode())
     return h.hexdigest()
 
 
@@ -116,7 +122,7 @@ def verify_checksums(sums_file: str | Path) -> dict[str, bool]:
         digest, rel = line.split(maxsplit=1)
         rel = rel.lstrip("*")
         p = base / rel
-        out[rel] = p.is_file() and sha256_file(p) == digest.lower()
+        out[rel] = p.is_file() and _checkout_sha256(p) == digest.lower()
     return out
 
 
@@ -168,8 +174,31 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
         (report the offending task_id/trial/attempt);
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
-    # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    path = Path(out_dir) / "results.jsonl"
+    if not path.is_file():
+        return [f"missing {path.name}"]
+    records = read_jsonl(path)
+    problems = []
+    if len({r.get("task_id") for r in records}) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct task ids, found {len({r.get('task_id') for r in records})}")
+    fresh = fresh_db_hash()
+    for i, rec in enumerate(records, 1):
+        for key, typ in PILOT_REQUIRED.items():
+            if key not in rec or (not isinstance(rec[key], typ) or (typ is int and isinstance(rec[key], bool))):
+                problems.append(f"record {i}: invalid or missing {key}")
+        if rec.get("status") not in {"pass", "fail", "error"}:
+            problems.append(f"record {i}: invalid status {rec.get('status')!r}")
+        for group, keys in (("agent_tokens", ("input", "cached_input", "output")), ("sim_tokens", ("input", "output"))):
+            tokens = rec.get(group)
+            if isinstance(tokens, dict):
+                for key in keys:
+                    if not isinstance(tokens.get(key), int) or isinstance(tokens.get(key), bool):
+                        problems.append(f"record {i}: invalid {group}.{key}")
+        if rec.get("initial_db_hash") != fresh:
+            problems.append(f"dirty initial DB: {rec.get('task_id')} trial {rec.get('trial')} attempt {rec.get('attempt')}")
+        if rec.get("status") == "error" or rec.get("termination_reason") == "infra_error":
+            problems.append(f"environment error: {rec.get('task_id')} trial {rec.get('trial')} attempt {rec.get('attempt')}")
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -184,5 +213,18 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     Return (decision, reason) where reason is a short English sentence that mentions the longest streak in
     minutes (1 decimal) or the budget figures.
     """
-    # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    events = sorted(health_events, key=lambda e: datetime.fromisoformat(e["ts"].replace("Z", "+00:00")))
+    longest = 0.0
+    start = end = None
+    for ev in events:
+        ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
+        if ev.get("ok"):
+            start = end = None
+            continue
+        if start is None:
+            start = ts
+        end = ts
+        longest = max(longest, (end-start).total_seconds()/60)
+    if spent_usd > budget_usd:
+        return True, f"Spend ${spent_usd:.2f} exceeded the ${budget_usd:.2f} budget; switch to BFCL multi-turn."
+    return longest > window_min, f"Longest continuous simulator failure streak: {longest:.1f} minutes (fallback threshold: more than {window_min:.1f})."
